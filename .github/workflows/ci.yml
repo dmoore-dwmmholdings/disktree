@@ -11,11 +11,12 @@ env:
 
 jobs:
   test:
-    # Windows is the primary target; Linux keeps the portable walk honest.
+    # Windows is the primary target; Linux keeps the portable walk honest, and
+    # macOS covers the firmlink handling, which only compiles there.
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -26,19 +27,19 @@ jobs:
       - run: cargo fmt --all --check
 
       # The MFT diagnostics (probe, mftprobe) read raw NTFS volumes and exist
-      # only on Windows, so the Linux job checks the portable library and binary
+      # only on Windows, so the Unix jobs check the portable library and binary
       # rather than pretending those examples build everywhere.
       - name: clippy (windows, everything)
         if: runner.os == 'Windows'
         run: cargo clippy --all-targets
-      - name: clippy (linux, portable targets)
+      - name: clippy (unix, portable targets)
         if: runner.os != 'Windows'
         run: cargo clippy --lib --bins
 
       - name: test (windows, everything)
         if: runner.os == 'Windows'
         run: cargo test --all-targets
-      - name: test (linux, portable targets)
+      - name: test (unix, portable targets)
         if: runner.os != 'Windows'
         run: cargo test --lib --bins
 

@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **macOS reported several times the drive's capacity.** Scanning `/` on a 1 TB
+  Mac reported 3.7 TB, for three reasons, now fixed on macOS and Linux:
+  - Firmlinks made every file under `/Users`, `/Applications`, and the other
+    writable directories count twice, once more under `/System/Volumes/Data`.
+    That copy is now a zero-byte entry when the original is also in the scan.
+  - Sizes were apparent lengths, so a sparse 1 TB `Docker.raw` holding 100 GB
+    counted as 1 TB. Sizes are now allocated bytes, as `du` reports them.
+  - The walk crossed into other mounted filesystems (`/Volumes/*`, `/dev`,
+    mounted disk images, the system's helper volumes; `/proc` on Linux). A
+    directory on a different device from the scan root is now a zero-byte
+    entry, as a mount point already was on Windows.
+
+  Hard-linked files on macOS and Linux also count once instead of once per name;
+  Cargo `target` directories and the pnpm store hold many of them. Scanning `/`
+  on the 1 TB Mac now reports 811 GB, against `df`'s 796 GB in use. Windows
+  behaviour and performance are unchanged.
+
 ## [0.2.0] - 2026-07-26
 
 ### Added

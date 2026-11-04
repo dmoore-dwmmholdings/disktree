@@ -7,6 +7,8 @@
 //!
 //! See the [crate docs](crate) for what the sizes do and do not include.
 
+#[cfg(unix)]
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,7 +33,7 @@ pub struct ScanProgress {
     pub dirs: AtomicU64,
     /// Files counted so far.
     pub files: AtomicU64,
-    /// Bytes counted so far, as apparent sizes.
+    /// Bytes counted so far, measured as described in the [crate docs](crate).
     pub bytes: AtomicU64,
     /// Entries that could not be read. See [`Tree::errors`].
     pub errors: AtomicU64,
@@ -51,10 +53,11 @@ pub struct Node {
     /// The root node is the exception: it holds a display string for the whole
     /// scanned path, which is why [`Tree::path_of`] skips it.
     pub name: OsString,
-    /// Whether this is a directory. Symlinks and junctions are recorded as
-    /// non-directories, since they are never traversed.
+    /// Whether this is a directory. Symlinks, junctions, and mount points are
+    /// recorded as non-directories, since they are never traversed.
     pub is_dir: bool,
-    /// Total apparent bytes in this entry, including its whole subtree.
+    /// Total bytes in this entry, including its whole subtree. The
+    /// [crate docs](crate) say what a byte means on each platform.
     pub size: u64,
     /// Total files in this entry, including its whole subtree.
     pub n_files: u64,
@@ -179,7 +182,8 @@ pub fn scan_with_threads(root: PathBuf, progress: &ScanProgress, threads: Option
     let start = Instant::now();
     let root_name = OsString::from(root.display().to_string());
     let pool = io_pool(threads);
-    let entry = pool.install(|| scan_dir(root_name, &root, progress));
+    let fence = Fence::new(&root);
+    let entry = pool.install(|| scan_dir(root_name, &root, progress, &fence));
     let scan_secs = start.elapsed().as_secs_f64();
 
     let expected =
@@ -224,7 +228,126 @@ pub fn scan_with_threads(root: PathBuf, progress: &ScanProgress, threads: Option
     }
 }
 
-fn scan_dir(name: OsString, path: &Path, progress: &ScanProgress) -> ScanEntry {
+/// What keeps the walk from counting anything twice or off the scanned volume.
+///
+/// On Windows every directory boundary is a reparse point, which `is_symlink()`
+/// already catches, so this holds nothing there and costs nothing. On Unix a
+/// mount point is an ordinary directory, recognisable only by its device
+/// differing from the scan root's; on macOS, firmlinks make one directory
+/// reachable by two paths; and hard links, which `lstat` exposes for free, make
+/// one file reachable by several.
+struct Fence {
+    /// Device of the scan root. A directory on any other device is a mount point.
+    #[cfg(unix)]
+    dev: Option<u64>,
+    /// See [`firmlink_duplicates`].
+    #[cfg(target_os = "macos")]
+    firmlinked: HashSet<PathBuf>,
+    /// `(device, inode)` of every multiply-linked file counted so far. Only files
+    /// with more than one link take this lock, so ordinary files never contend.
+    #[cfg(unix)]
+    linked: Mutex<HashSet<(u64, u64)>>,
+}
+
+impl Fence {
+    #[cfg(not(unix))]
+    fn new(_root: &Path) -> Self {
+        Fence {}
+    }
+
+    #[cfg(unix)]
+    fn new(root: &Path) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Fence {
+            dev: fs::metadata(root).ok().map(|m| m.dev()),
+            #[cfg(target_os = "macos")]
+            firmlinked: match (
+                fs::read_to_string("/usr/share/firmlinks"),
+                fs::canonicalize(root),
+            ) {
+                (Ok(table), Ok(canonical)) => firmlink_duplicates(&table, root, &canonical),
+                _ => HashSet::new(),
+            },
+            linked: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// The bytes a file counts for.
+    ///
+    /// On Unix this is what the file occupies on disk, as `du` reports it, and a
+    /// hard-linked file counts once, under whichever name the walk reaches first.
+    /// Apparent length is badly wrong there: VM and container images are
+    /// routinely sparse, and one 1 TB `Docker.raw` holding 100 GB would fill the
+    /// display of a 1 TB drive on its own. On Windows it stays the apparent
+    /// length, which the directory entry already carries and which the MFT scan
+    /// reports identically.
+    #[cfg(unix)]
+    fn file_size(&self, meta: &fs::Metadata) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 && !self.linked.lock().unwrap().insert((meta.dev(), meta.ino())) {
+            return 0;
+        }
+        // st_blocks is in 512-byte units on every Unix, whatever st_blksize says.
+        meta.blocks() * 512
+    }
+
+    #[cfg(not(unix))]
+    fn file_size(&self, meta: &fs::Metadata) -> u64 {
+        meta.len()
+    }
+
+    /// True if the directory `entry`, at `path`, must not be entered.
+    #[cfg(not(unix))]
+    fn excludes(&self, _entry: &fs::DirEntry, _path: &Path) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    fn excludes(&self, entry: &fs::DirEntry, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(target_os = "macos")]
+        if self.firmlinked.contains(path) {
+            return true;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = path;
+        // If the stat fails, enter anyway and let read_dir report the error.
+        self.dev
+            .is_some_and(|root| entry.metadata().is_ok_and(|m| m.dev() != root))
+    }
+}
+
+/// Paths under the Data volume that duplicate a firmlinked directory in the scan.
+///
+/// macOS splits the boot volume in two and stitches the writable half back in
+/// with firmlinks, so `/Users` and `/System/Volumes/Data/Users` are one
+/// directory, on one device, with one inode. Walking both counts every user file
+/// twice. `table` is `/usr/share/firmlinks`: one `source<TAB>target` per line,
+/// `target` relative to the Data volume. A target is only a duplicate when its
+/// source is inside the scan too, so scanning `/System/Volumes/Data` by itself
+/// still counts everything in it.
+///
+/// Returned paths are spelled from `root` as given, because that is how the walk
+/// builds the paths they are compared against; `canonical_root` is for deciding
+/// what is inside the scan.
+#[cfg(target_os = "macos")]
+fn firmlink_duplicates(table: &str, root: &Path, canonical_root: &Path) -> HashSet<PathBuf> {
+    let data = Path::new("/System/Volumes/Data");
+    table
+        .lines()
+        .filter_map(|line| {
+            let (source, target) = line.split_once('\t')?;
+            if !Path::new(source).starts_with(canonical_root) {
+                return None;
+            }
+            let duplicate = data.join(target);
+            let inside = duplicate.strip_prefix(canonical_root).ok()?;
+            Some(root.join(inside))
+        })
+        .collect()
+}
+
+fn scan_dir(name: OsString, path: &Path, progress: &ScanProgress, fence: &Fence) -> ScanEntry {
     // Counters are accumulated locally and published once per directory. Doing
     // it per entry puts 32 workers on the same cache line for no extra fidelity.
     let mut n_files_here = 0u64;
@@ -296,13 +419,27 @@ fn scan_dir(name: OsString, path: &Path, progress: &ScanProgress) -> ScanEntry {
         }
 
         if file_type.is_dir() {
-            subdirs.push((entry.file_name(), entry.path()));
+            // A mount point or firmlink duplicate is shown, like a junction, as
+            // an empty entry: it is real, but its contents are not this
+            // volume's, or are already counted under another path.
+            let child = entry.path();
+            if fence.excludes(&entry, &child) {
+                children.push(ScanEntry {
+                    name: entry.file_name(),
+                    is_dir: false,
+                    size: 0,
+                    n_files: 0,
+                    children: Vec::new(),
+                });
+            } else {
+                subdirs.push((entry.file_name(), child));
+            }
         } else {
             // On Windows this is served from the cached directory entry and
             // cannot fail; on other platforms it can, and a silent 0 would be
             // reported as a real size, so count it.
             let size = match entry.metadata() {
-                Ok(m) => m.len(),
+                Ok(m) => fence.file_size(&m),
                 Err(_) => {
                     errors_here += 1;
                     0
@@ -330,7 +467,7 @@ fn scan_dir(name: OsString, path: &Path, progress: &ScanProgress) -> ScanEntry {
 
     let mut scanned_dirs: Vec<ScanEntry> = subdirs
         .into_par_iter()
-        .map(|(name, path)| scan_dir(name, &path, progress))
+        .map(|(name, path)| scan_dir(name, &path, progress, fence))
         .collect();
     children.append(&mut scanned_dirs);
 
@@ -351,19 +488,21 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
 
+    // Sizes are whole 4 KiB blocks so that apparent and allocated sizes agree,
+    // and the same totals hold on every platform.
     fn build_fixture(root: &Path) {
         fs::create_dir_all(root.join("sub").join("inner")).unwrap();
         File::create(root.join("a.txt"))
             .unwrap()
-            .write_all(&[0u8; 100])
+            .write_all(&[0u8; 4096])
             .unwrap();
         File::create(root.join("sub").join("b.txt"))
             .unwrap()
-            .write_all(&[0u8; 2048])
+            .write_all(&[0u8; 12288])
             .unwrap();
         File::create(root.join("sub").join("inner").join("c.txt"))
             .unwrap()
-            .write_all(&[0u8; 1])
+            .write_all(&[0u8; 8192])
             .unwrap();
     }
 
@@ -388,11 +527,11 @@ mod tests {
         let progress = ScanProgress::default();
         let tree = scan(root.clone(), &progress);
 
-        assert_eq!(tree.nodes[tree.root].size, 2149);
+        assert_eq!(tree.nodes[tree.root].size, 24576);
         assert_eq!(tree.nodes[tree.root].n_files, 3);
 
         let sub = child_by_name(&tree, tree.root, "sub");
-        assert_eq!(tree.nodes[sub].size, 2049);
+        assert_eq!(tree.nodes[sub].size, 20480);
         assert_eq!(tree.nodes[sub].n_files, 2);
 
         let inner = child_by_name(&tree, sub, "inner");
@@ -436,7 +575,7 @@ mod tests {
             "junction was traversed"
         );
         // The junction's target must still be counted once, via the real path.
-        assert_eq!(tree.nodes[tree.root].size, 2149);
+        assert_eq!(tree.nodes[tree.root].size, 24576);
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -451,13 +590,84 @@ mod tests {
         let inner = child_by_name(&tree, sub, "inner");
         tree.remove(inner);
 
-        assert_eq!(tree.nodes[sub].size, 2048);
+        assert_eq!(tree.nodes[sub].size, 12288);
         assert_eq!(tree.nodes[sub].n_files, 1);
-        assert_eq!(tree.nodes[tree.root].size, 2148);
+        assert_eq!(tree.nodes[tree.root].size, 16384);
         assert_eq!(tree.nodes[tree.root].n_files, 2);
         assert!(tree.is_gone(inner));
         assert!(!tree.is_gone(sub));
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A sparse file counts for what it occupies. Before this, a 1 TB Docker
+    /// image holding 100 GB made a 1 TB Mac report several TB in use.
+    #[cfg(unix)]
+    #[test]
+    fn sparse_file_counts_allocated_bytes() {
+        let root = fixture_root("sparse");
+        File::create(root.join("disk.img"))
+            .unwrap()
+            .set_len(1 << 30)
+            .unwrap();
+
+        let progress = ScanProgress::default();
+        let tree = scan(root.clone(), &progress);
+        let img = child_by_name(&tree, tree.root, "disk.img");
+        assert!(
+            tree.nodes[img].size < 1 << 20,
+            "sparse file counted as {} bytes",
+            tree.nodes[img].size
+        );
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Both names of a hard-linked file appear, but its bytes count once.
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_counts_once() {
+        let root = fixture_root("hardlink");
+        fs::hard_link(root.join("sub").join("b.txt"), root.join("b_again.txt")).unwrap();
+
+        let progress = ScanProgress::default();
+        let tree = scan(root.clone(), &progress);
+        assert_eq!(tree.nodes[tree.root].size, 24576);
+        assert_eq!(tree.nodes[tree.root].n_files, 4);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn firmlink_duplicates_only_when_both_paths_are_scanned() {
+        let table = "/Users\tUsers\n/System/Library/Caches\tSystem/Library/Caches\n";
+        let set = |root: &str| {
+            let mut v: Vec<PathBuf> = firmlink_duplicates(table, Path::new(root), Path::new(root))
+                .into_iter()
+                .collect();
+            v.sort();
+            v
+        };
+
+        assert_eq!(
+            set("/"),
+            [
+                PathBuf::from("/System/Volumes/Data/System/Library/Caches"),
+                PathBuf::from("/System/Volumes/Data/Users"),
+            ]
+        );
+        // Only the Caches firmlink has both ends under /System.
+        assert_eq!(
+            set("/System"),
+            [PathBuf::from("/System/Volumes/Data/System/Library/Caches")]
+        );
+        // Scanning the Data volume directly reaches each directory once.
+        assert!(set("/System/Volumes/Data").is_empty());
+        assert!(set("/Users").is_empty());
+
+        // Paths are spelled from the root as given, not as canonicalized.
+        let dup = firmlink_duplicates(table, Path::new("/x/.."), Path::new("/"));
+        assert!(dup.contains(Path::new("/x/../System/Volumes/Data/Users")));
     }
 }

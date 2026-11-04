@@ -71,7 +71,7 @@ Marks persist while you navigate, so you can gather things from several director
 
 Disk usage tools disagree with each other and with Explorer, always for the same handful of reasons. Here is exactly what `disktree` reports, so you can tell a real discrepancy from an expected one.
 
-**Sizes are apparent, not allocated.** A file's size here is its logical length — what `dir` shows and what `std::fs::Metadata::len` returns. It is not the space the file occupies on disk. These differ for:
+**On Windows, sizes are apparent, not allocated.** A file's size here is its logical length — what `dir` shows and what `std::fs::Metadata::len` returns. It is not the space the file occupies on disk. These differ for:
 
 - **Compressed files** (NTFS compression, or Windows' WOF/"compact" compression used for many system files): apparent size is *larger* than the space used.
 - **Sparse files** (VM disk images, some database files): a 100 GB sparse file with 2 GB written reports 100 GB here.
@@ -80,11 +80,15 @@ Disk usage tools disagree with each other and with Explorer, always for the same
 
 WizTree's default column is *allocated* size, so it will not match this tool. That is not a bug in either.
 
-**Hard links are counted once per link by the directory walk, and once in total by the MFT scan.** A directory entry cannot tell that two names share the same data, so the walk contributes a three-link file's size three times. `C:\Windows` uses hard links heavily, which is why the two scanners report different totals for it — see [Do the two scanners agree?](#do-the-two-scanners-agree) below. The MFT scan also attaches a multi-linked file to one parent, so it appears in one directory only.
+**On macOS and Linux, sizes are allocated, and each file counts once.** There, a file's size is the space it occupies on disk, the same number `du` reports, and a hard-linked file counts once, under whichever name the scan reaches first. Apparent sizes do not work on those systems: Docker Desktop's `Docker.raw` and most VM disk images are sparse, and one of them can claim more than the capacity of the whole drive.
+
+On macOS, scanning `/` also meets *firmlinks*: `/Users`, `/Applications`, and the other writable directories are also reachable under `/System/Volumes/Data`. The copy under `/System/Volumes/Data` is shown as a zero-byte entry, so each file counts once. To see that volume's contents by that path, scan `/System/Volumes/Data` directly.
+
+**On Windows, hard links are counted once per link by the directory walk, and once in total by the MFT scan.** A directory entry cannot tell that two names share the same data, so the walk contributes a three-link file's size three times. `C:\Windows` uses hard links heavily, which is why the two scanners report different totals for it — see [Do the two scanners agree?](#do-the-two-scanners-agree) below. The MFT scan also attaches a multi-linked file to one parent, so it appears in one directory only.
 
 **Alternate data streams are not counted.** Only the main stream of each file.
 
-**Symlinks, junctions, and mount points are shown as zero-byte entries and never followed.** This is deliberate: following them would double-count, or loop forever. If a whole volume is mounted into a directory inside your scan, it appears as an empty entry rather than being counted at its mount point — scan it by its own path instead. Note that Dropbox and OneDrive folders are *not* in this category and are counted normally.
+**Symlinks, junctions, and mount points are shown as zero-byte entries and never followed.** This is deliberate: following them would double-count, or loop forever. If a whole volume is mounted into a directory inside your scan, it appears as an empty entry rather than being counted at its mount point — scan it by its own path instead. On macOS and Linux, this includes every directory on a different device from the one you scanned: `/Volumes/*`, `/dev`, `/proc`, mounted disk images, and the system's own helper volumes. Note that Dropbox and OneDrive folders are *not* in this category and are counted normally.
 
 **Unreadable directories contribute zero.** The header shows a count of them. A scan of `C:\` as a normal user will always have some, so treat the total as a floor.
 

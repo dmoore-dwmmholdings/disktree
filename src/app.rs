@@ -387,11 +387,11 @@ mod tests {
         fs::create_dir_all(root.join("beta")).unwrap();
         File::create(root.join("alpha").join("bin"))
             .unwrap()
-            .write_all(&[0u8; 300])
+            .write_all(&[0u8; 4096])
             .unwrap();
         File::create(root.join("beta").join("bin"))
             .unwrap()
-            .write_all(&[0u8; 400])
+            .write_all(&[0u8; 8192])
             .unwrap();
 
         let progress = ScanProgress::default();
@@ -460,7 +460,7 @@ mod tests {
         assert!(app.tree.is_gone(a), "vanished target still in tree");
         assert_eq!(
             app.tree.nodes[app.tree.root].size,
-            root_size_before - 300,
+            root_size_before - 4096,
             "ancestor size not corrected"
         );
         let status = app.status.clone().unwrap_or_default();
@@ -477,7 +477,7 @@ mod tests {
         app.perform_delete(&[b], true);
 
         assert!(app.tree.is_gone(b));
-        assert_eq!(app.tree.nodes[app.tree.root].size, before - 400);
+        assert_eq!(app.tree.nodes[app.tree.root].size, before - 8192);
         assert!(
             !std::path::Path::new(&root)
                 .join("beta")

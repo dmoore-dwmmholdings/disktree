@@ -376,11 +376,11 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         File::create(root.join("big.bin"))
             .unwrap()
-            .write_all(&[0u8; 8000])
+            .write_all(&[0u8; 32768])
             .unwrap();
         File::create(root.join("small.bin"))
             .unwrap()
-            .write_all(&[0u8; 2000])
+            .write_all(&[0u8; 8192])
             .unwrap();
 
         let progress = ScanProgress::default();
